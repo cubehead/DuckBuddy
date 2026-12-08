@@ -84,6 +84,7 @@ struct Conn {
 /// orderings that a single connection per service breaks. At most four sockets per service per
 /// session, and in practice two.
 pub struct Pool {
+    pub read_only: bool,
     sockets: Sockets,
     conns: HashMap<(proto::Service, proto::Lane), Conn>,
     /// Every reply and notification from every service, merged. Merging is safe because JSON-RPC
@@ -96,10 +97,16 @@ pub struct Pool {
 impl Pool {
     pub fn new(sockets: Sockets, replies: mpsc::Sender<String>) -> Self {
         Self {
+            read_only: false,
             sockets,
             conns: HashMap::new(),
             replies,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn robot_path(&self) -> &Path {
+        &self.sockets.robot
     }
 
     /// Send one line to `service` on `lane`'s connection, connecting first if needed.

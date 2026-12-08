@@ -101,6 +101,20 @@ struct Args {
     /// Worth it only for a consumer that cannot rotate for itself.
     #[arg(long)]
     flip_in_pipeline: bool,
+
+    /// Use R16 shared preview and make the network data channel read-only.
+    #[arg(long)]
+    duckbuddy: bool,
+
+    /// Opt in to board-side clips from the shared R16 camera. Use a trusted LAN
+    /// and a private, pre-created writable directory (mode 0700).
+    #[arg(long, requires = "duckbuddy")]
+    duckbuddy_recordings_dir: Option<PathBuf>,
+
+    /// Enable Flutter's autonomous toggle through the existing R16 ducklife
+    /// MotionOwner socket, never directly to motors. Disabled by default.
+    #[arg(long, requires = "duckbuddy")]
+    duckbuddy_roam_socket: Option<PathBuf>,
 }
 
 #[cfg(target_os = "linux")]
@@ -186,16 +200,18 @@ fn main() -> ExitCode {
         // a port already in use, which `Restart=always` cannot fix by trying again; a robot that
         // streams and answers control calls with no console is much better than one that does
         // neither. So this is logged at error and the daemon carries on.
-        let page = mediad::web::page(args.port);
-        let (web_host, web_port) = (args.host.clone(), args.web_port);
-        tokio::spawn(async move {
-            if let Err(e) = mediad::web::serve(&web_host, web_port, page).await {
-                tracing::error!(
-                    error = %format!("{e:#}"),
-                    "the console is not being served; video and control are unaffected"
-                );
-            }
-        });
+        if !args.duckbuddy {
+            let page = mediad::web::page(args.port);
+            let (web_host, web_port) = (args.host.clone(), args.web_port);
+            tokio::spawn(async move {
+                if let Err(e) = mediad::web::serve(&web_host, web_port, page).await {
+                    tracing::error!(
+                        error = %format!("{e:#}"),
+                        "the console is not being served; video and control are unaffected"
+                    );
+                }
+            });
+        }
 
         // Before the pipeline, because `webrtcsink`'s `meta` is set as the element is built and a
         // producer that registered without a name would keep it until this daemon restarts. Costs a
@@ -211,7 +227,9 @@ fn main() -> ExitCode {
             "producing as"
         );
 
-        let source = if media.camera {
+        let source = if args.duckbuddy {
+            mediad::pipeline::Source::DuckBuddy
+        } else if media.camera {
             mediad::pipeline::Source::Camera(mediad::pipeline::Camera {
                 device: args.camera_device.clone(),
                 exposure: args.exposure,
@@ -274,7 +292,7 @@ fn main() -> ExitCode {
                 );
                 None
             }
-            (mediad::pipeline::Source::Test, _) => None,
+            (mediad::pipeline::Source::Test | mediad::pipeline::Source::DuckBuddy, _) => None,
         };
 
         // **The duck detector, from the same config file as everything else.** `[detect]` lives in
@@ -323,12 +341,37 @@ fn main() -> ExitCode {
             rotate: args.rotate,
         };
 
+        let recorder = args.duckbuddy_recordings_dir.and_then(|dir| {
+            match mediad::recordings::Recorder::new(dir, args.rotate) {
+                Ok(recorder) => Some(recorder),
+                Err(error) => {
+                    tracing::warn!(%error, "R16 board recording unavailable");
+                    None
+                }
+            }
+        });
+
+        let roam = args.duckbuddy_roam_socket.and_then(|socket| {
+            match mediad::duckbuddy_roam::Roam::new(socket) {
+                Ok(backend) => Some(std::sync::Arc::new(backend)),
+                Err(error) => {
+                    tracing::warn!(%error, "R16 autonomous backend unavailable");
+                    None
+                }
+            }
+        });
+
         // One session per peer, each with its own connections to the services it talks to. Per
         // peer rather than shared, so one peer's minutes-long update cannot silence another's
         // telemetry — which is the same reason a session keeps one connection per lane.
         while let Some(channel) = channels.recv().await {
             let (replies_tx, mut replies_rx) = tokio::sync::mpsc::channel::<String>(256);
-            let pool = mediad::upstream::Pool::new(Default::default(), replies_tx);
+            let mut sockets = mediad::upstream::Sockets::default();
+            if args.duckbuddy {
+                sockets.robot = "/tmp/robotd.sock".into();
+            }
+            let mut pool = mediad::upstream::Pool::new(sockets, replies_tx);
+            pool.read_only = args.duckbuddy;
 
             let to_peer = channel.outbound.clone();
             tokio::spawn(async move {
@@ -376,11 +419,14 @@ fn main() -> ExitCode {
                 });
             }
 
-            tokio::spawn(mediad::session::run(
+            tokio::spawn(mediad::session::run_with_recorder(
                 channel.inbound,
                 channel.outbound,
                 pool,
                 video,
+                recorder.clone(),
+                roam.clone(),
+                channel.local_check,
             ));
         }
 

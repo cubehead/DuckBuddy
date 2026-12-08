@@ -50,6 +50,8 @@ tracing-subscriber = { workspace = true, features = ["env-filter"] }
 # The board runs 1.26.2, so this is comfortably satisfied — and pinning the floor at what the
 # plugin requires rather than at what the board happens to have means a build failure here would
 # name a real incompatibility rather than an accident of one robot's package versions.
+base64 = "0.22"
+libc = "0.2"
 gstreamer = { version = "0.24", features = ["v1_22"] }
 # `appsink`, for the raw NV12 branch off the tee — perception and `get_frame` both want pixels,
 # and taking them off the encoded branch would mean decoding what was just encoded.

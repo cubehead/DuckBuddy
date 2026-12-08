@@ -187,6 +187,7 @@ pub enum Source {
     /// A test pattern. Works with no camera attached, which is what makes a session testable
     /// before the capture path exists.
     Test,
+    DuckBuddy,
     /// The head camera, through the rkisp capture path.
     Camera(Camera),
 }
@@ -250,6 +251,7 @@ pub struct Channel {
     pub inbound: mpsc::Receiver<String>,
     /// Lines to send the peer.
     pub outbound: mpsc::Sender<String>,
+    pub local_check: crate::session::LocalCheck,
 }
 
 /// Build and start the pipeline. Returns it, plus a stream of control channels — one per peer.
@@ -298,6 +300,7 @@ pub fn start(
 
     let pipeline = gst::Pipeline::new();
 
+    let mut duckbuddy = None;
     let src = match &source {
         Source::Test => {
             let src = make("videotestsrc")?;
@@ -305,6 +308,32 @@ pub fn start(
             // the clock. A camera is live by construction and needs no such property.
             src.set_property("is-live", true);
             src
+        }
+        Source::DuckBuddy => {
+            let jpeg_caps = gst::Caps::builder("image/jpeg")
+                .field("framerate", gst::Fraction::new(fps as i32, 1))
+                .build();
+            let app = gstreamer_app::AppSrc::builder()
+                .caps(&jpeg_caps)
+                .is_live(true)
+                .do_timestamp(true)
+                .format(gst::Format::Time)
+                .max_bytes(2_000_000)
+                .block(false)
+                .build();
+            let dec = make("jpegdec")?;
+            let convert = make("videoconvert")?;
+            let scale = make("videoscale")?;
+            let rate = make("videorate")?;
+            let bin = gst::Bin::new();
+            bin.add_many([app.upcast_ref(), &dec, &convert, &scale, &rate])?;
+            gst::Element::link_many([app.upcast_ref(), &dec, &convert, &scale, &rate])?;
+            let pad =
+                gst::GhostPad::with_target(&rate.static_pad("src").context("videorate src")?)?;
+            pad.set_active(true)?;
+            bin.add_pad(&pad)?;
+            duckbuddy = Some(app);
+            bin.upcast()
         }
         Source::Camera(camera) => camera_source(camera, fps)?,
     };
@@ -401,6 +430,9 @@ pub fn start(
     sink.set_property("run-signalling-server", true);
     sink.set_property("signalling-server-host", host);
     sink.set_property("signalling-server-port", port);
+    if matches!(&source, Source::DuckBuddy) {
+        sink.set_property("stun-server", Option::<&str>::None);
+    }
 
     // Who this robot is, handed to every peer in the signalling server's `list` answer — so a
     // client knows which robot it found before it negotiates anything. [`crate::producer`] is what
@@ -555,6 +587,9 @@ pub fn start(
     // no reason for either. Two rounds of guessing went into diagnosing something GStreamer was
     // already saying out loud.
     watch_bus(&pipeline);
+    if let Some(app) = duckbuddy {
+        crate::duckbuddy_camera::start(app, consumers.clone(), fps);
+    }
 
     pipeline
         .set_state(gst::State::Playing)
@@ -1311,6 +1346,69 @@ fn wire_consumers(
     Ok(())
 }
 
+fn private_host_candidate(kind: Option<&str>, address: Option<&str>) -> bool {
+    kind == Some("host")
+        && address
+            .and_then(|address| address.parse::<std::net::Ipv4Addr>().ok())
+            .is_some_and(|address| address.is_private())
+}
+
+/// Read the selected candidate pair of the SCTP/DataChannel transport itself.
+/// GStreamer 1.26's generic get-stats collates RTP pad stats: a control-only
+/// peer may carry no RTP at all. Follow the actual DTLS/ICE transport instead.
+fn control_ice_pair(
+    element: &gst::Element,
+) -> Option<(
+    gst_webrtc::WebRTCICECandidateStats,
+    gst_webrtc::WebRTCICECandidateStats,
+)> {
+    use gst_webrtc::prelude::WebRTCICEExt as _;
+    element.find_property("sctp-transport")?;
+    let sctp = element
+        .property_value("sctp-transport")
+        .get::<Option<gst_webrtc::WebRTCSCTPTransport>>()
+        .ok()??;
+    let transport = sctp.transport()?.transport()?;
+    use gst_webrtc::WebRTCICEConnectionState as State;
+    if !matches!(transport.state(), State::Connected | State::Completed) {
+        return None;
+    }
+
+    // Debian's default libnice ICE backend exposes a construct-only "stream"
+    // property. If a different backend does not expose it, fail closed.
+    transport.find_property("stream")?;
+    let stream = transport
+        .property_value("stream")
+        .get::<Option<gst_webrtc::WebRTCICEStream>>()
+        .ok()??;
+    element.find_property("ice-agent")?;
+    let ice = element
+        .property_value("ice-agent")
+        .get::<Option<gst_webrtc::WebRTCICE>>()
+        .ok()??;
+    ice.selected_pair(&stream)
+}
+
+fn local_path_check(webrtcbin: &gst::Element) -> crate::session::LocalCheck {
+    let element = webrtcbin.downgrade();
+    Arc::new(move || {
+        let element = element.clone();
+        Box::pin(async move {
+            // A native ICE query must not hold up the async disconnect watcher.
+            tokio::task::spawn_blocking(move || {
+                let Some((local, remote)) = element.upgrade().and_then(|e| control_ice_pair(&e))
+                else {
+                    return false;
+                };
+                private_host_candidate(local.type_(), local.ipaddr())
+                    && private_host_candidate(remote.type_(), remote.ipaddr())
+            })
+            .await
+            .unwrap_or(false)
+        })
+    })
+}
+
 /// Create the `control` datachannel on one peer's `webrtcbin` and bridge it to channels.
 fn open_control_channel(
     webrtcbin: &gst::Element,
@@ -1377,12 +1475,25 @@ fn open_control_channel(
     });
 
     tracing::info!(peer, "control channel open");
-    Ok(Channel { inbound, outbound })
+    Ok(Channel {
+        inbound,
+        outbound,
+        local_check: local_path_check(webrtcbin),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recorder_requires_private_host_candidates() {
+        assert!(private_host_candidate(Some("host"), Some("192.168.1.9")));
+        assert!(!private_host_candidate(Some("srflx"), Some("192.168.1.9")));
+        assert!(!private_host_candidate(Some("relay"), Some("192.168.1.9")));
+        assert!(!private_host_candidate(Some("host"), Some("203.0.113.9")));
+        assert!(!private_host_candidate(None, None));
+    }
 
     /// A quarter turn swaps the frame's axes; a half turn does not.
     ///

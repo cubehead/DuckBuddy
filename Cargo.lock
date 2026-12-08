@@ -2426,6 +2426,7 @@ version = "0.10.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64",
  "clap",
  "duck-detect",
  "duck-ipc-proto",
@@ -2434,6 +2435,7 @@ dependencies = [
  "gstreamer-app",
  "gstreamer-video",
  "gstreamer-webrtc",
+ "libc",
  "robotd-params",
  "serde_json",
  "tempfile",

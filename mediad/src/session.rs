@@ -7,7 +7,7 @@
 //!
 //! ## What it does not do
 //!
-//! **It never parses a reply.** Requests are read far enough to route them and no further;
+//! **It never parses an upstream reply.** Requests are read far enough to route them and no further;
 //! everything a service emits is forwarded verbatim. Two things follow, and both matter:
 //!
 //! - A subscription works with no special case. It is a stream of notifications on an open
@@ -72,18 +72,130 @@ pub fn video_notification(video: Video) -> String {
     )
 }
 
+// R16 does not implement these V48 robotd handlers. Advertise the same schema,
+// without claiming a mode is present, and keep motor control behind the guard.
+fn duckbuddy_features(roam: Option<bool>) -> serde_json::Value {
+    let features = [
+        "autonomous",
+        "laser_follow",
+        "person_follow",
+        "duck_follow",
+        "pickup_auto_stop",
+        "m4_head_imu",
+    ]
+    .map(|id| {
+        if id == "autonomous" && let Some(enabled) = roam {
+            return serde_json::json!({"id":id,"control":"toggle","available":true,"enabled":enabled});
+        }
+        serde_json::json!({
+            "id": id, "control": "toggle", "available": false, "enabled": false,
+            "reason_code": "unsupported",
+        })
+    });
+    serde_json::json!({"schema_version": 1, "features": features})
+}
+
+fn reply(id: Option<proto::Id>, result: &serde_json::Value) -> String {
+    serde_json::to_string(&proto::Response::ok(id, result)).expect("Response serialises")
+}
+
 pub async fn run(
+    inbound: mpsc::Receiver<String>,
+    outbound: mpsc::Sender<String>,
+    pool: Pool,
+    video: Video,
+) {
+    run_inner(
+        inbound,
+        outbound,
+        pool,
+        video,
+        #[cfg(target_os = "linux")]
+        None,
+        #[cfg(target_os = "linux")]
+        None,
+        #[cfg(target_os = "linux")]
+        None,
+    )
+    .await;
+}
+
+#[cfg(target_os = "linux")]
+pub type LocalCheck = std::sync::Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send + Sync,
+>;
+
+#[cfg(target_os = "linux")]
+pub async fn run_with_recorder(
+    inbound: mpsc::Receiver<String>,
+    outbound: mpsc::Sender<String>,
+    pool: Pool,
+    video: Video,
+    recorder: Option<std::sync::Arc<crate::recordings::Recorder>>,
+    roam: Option<std::sync::Arc<crate::duckbuddy_roam::Roam>>,
+    local_check: LocalCheck,
+) {
+    run_inner(
+        inbound,
+        outbound,
+        pool,
+        video,
+        recorder,
+        roam,
+        Some(local_check),
+    )
+    .await;
+}
+
+async fn run_inner(
     mut inbound: mpsc::Receiver<String>,
     outbound: mpsc::Sender<String>,
     mut pool: Pool,
     video: Video,
+    #[cfg(target_os = "linux")] recorder: Option<std::sync::Arc<crate::recordings::Recorder>>,
+    #[cfg(target_os = "linux")] roam: Option<std::sync::Arc<crate::duckbuddy_roam::Roam>>,
+    #[cfg(target_os = "linux")] local_check: Option<LocalCheck>,
 ) {
-    while let Some(line) = inbound.recv().await {
+    #[cfg(target_os = "linux")]
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(500));
+    #[cfg(target_os = "linux")]
+    let mut last = None;
+    loop {
+        #[cfg(not(target_os = "linux"))]
+        let line = inbound.recv().await;
+        #[cfg(target_os = "linux")]
+        let line = tokio::select! {
+            line = inbound.recv() => line,
+            _ = outbound.closed() => break,
+            _ = tick.tick(), if recorder.is_some() && local_check.is_some() => {
+                let state = recorder.as_ref().unwrap().status();
+                if last.as_ref() != Some(&state) && is_direct_lan(local_check.as_ref()).await {
+                    let msg = serde_json::json!({"jsonrpc":"2.0","method":"media.recording.state","params":state}).to_string();
+                    if outbound.try_send(msg).is_ok() {
+                        last = Some(state);
+                    }
+                }
+                continue;
+            }
+        };
+        let Some(line) = line else { break };
         let line = line.trim().to_string();
         if line.is_empty() {
             continue;
         }
-        if let Some(reply) = handle(&line, &mut pool, video).await {
+        if let Some(reply) = handle(
+            &line,
+            &mut pool,
+            video,
+            #[cfg(target_os = "linux")]
+            recorder.as_ref(),
+            #[cfg(target_os = "linux")]
+            roam.as_deref(),
+            #[cfg(target_os = "linux")]
+            local_check.as_ref(),
+        )
+        .await
+        {
             // A closed outbound means the peer is gone; there is nothing left to do for it.
             if outbound.send(reply).await.is_err() {
                 break;
@@ -93,9 +205,27 @@ pub async fn run(
     tracing::debug!("control channel ended");
 }
 
+#[cfg(target_os = "linux")]
+async fn is_direct_lan(check: Option<&LocalCheck>) -> bool {
+    if let Some(check) = check {
+        tokio::time::timeout(std::time::Duration::from_secs(2), check())
+            .await
+            .unwrap_or(false)
+    } else {
+        false
+    }
+}
+
 /// Route one line. Returns a reply to send back only when this transport answers it itself —
 /// which is to say, only when it refuses.
-async fn handle(line: &str, pool: &mut Pool, video: Video) -> Option<String> {
+async fn handle(
+    line: &str,
+    pool: &mut Pool,
+    video: Video,
+    #[cfg(target_os = "linux")] recorder: Option<&std::sync::Arc<crate::recordings::Recorder>>,
+    #[cfg(target_os = "linux")] roam: Option<&crate::duckbuddy_roam::Roam>,
+    #[cfg(target_os = "linux")] local_check: Option<&LocalCheck>,
+) -> Option<String> {
     let request: proto::Request = match serde_json::from_str(line) {
         Ok(request) => request,
         Err(e) => {
@@ -130,6 +260,130 @@ async fn handle(line: &str, pool: &mut Pool, video: Video) -> Option<String> {
         );
     }
 
+    if pool.read_only {
+        // The old Flutter autonomy switch reads back via robot.mode. Preserve
+        // the actual walking/roller mode from robotd; do not infer it from roam.
+        #[cfg(target_os = "linux")]
+        if request.method == "robot.mode"
+            && let Some(backend) = roam
+            && is_direct_lan(local_check).await
+            && let Some(enabled) = backend.state().await
+            && let Ok(mut mode) = crate::duckbuddy_roam::local_rpc(
+                pool.robot_path(),
+                "robot.mode",
+                serde_json::json!({}),
+                std::time::Duration::from_millis(450),
+            )
+            .await
+            && mode["mode"].is_string()
+        {
+            mode["autonomous"] = serde_json::json!(enabled);
+            return Some(reply(id, &mode));
+        }
+        if request.method == "robot.features" {
+            let active = None;
+            #[cfg(target_os = "linux")]
+            let active = match roam {
+                Some(backend) if is_direct_lan(local_check).await => backend.state().await,
+                _ => active,
+            };
+            return Some(reply(id, &duckbuddy_features(active)));
+        }
+        if matches!(
+            request.method.as_str(),
+            "robot.featureSet" | "robot.autonomous" | "robot.modeStop"
+        ) {
+            #[cfg(target_os = "linux")]
+            if let Some(backend) = roam {
+                let params = request.params.as_ref().and_then(|p| p.as_object());
+                let desired = match (request.method.as_str(), params) {
+                    ("robot.featureSet", Some(p))
+                        if p.len() == 2
+                            && p.get("feature").and_then(|v| v.as_str()) == Some("autonomous") =>
+                    {
+                        p.get("enabled").and_then(|v| v.as_bool())
+                    }
+                    ("robot.autonomous", Some(p)) if p.len() == 1 => {
+                        p.get("active").and_then(|v| v.as_bool())
+                    }
+                    _ => None,
+                };
+                if let (Some(_), Some(desired)) = (&id, desired)
+                    && is_direct_lan(local_check).await
+                {
+                    return Some(reply(id, &backend.set(desired).await));
+                }
+            }
+            return Some(error_line(
+                id,
+                proto::Error::new(
+                    proto::code::METHOD_NOT_FOUND,
+                    format!(
+                        "{}: R16 does not have the V48 motion backend enabled",
+                        request.method
+                    ),
+                ),
+            ));
+        }
+        if matches!(
+            request.method.as_str(),
+            "media.recording.status"
+                | "media.recording.list"
+                | "media.recording.chunk"
+                | "media.recording.start"
+                | "media.recording.stop"
+        ) {
+            #[cfg(target_os = "linux")]
+            if let Some(recorder) = recorder {
+                if id.is_none() {
+                    return None; // A recording RPC must have a reply, especially start/stop.
+                }
+                if !is_direct_lan(local_check).await {
+                    return Some(error_line(
+                        id,
+                        proto::Error::new(
+                            proto::code::METHOD_NOT_FOUND,
+                            "R16 recording requires a direct private LAN connection",
+                        ),
+                    ));
+                }
+                let recorder = recorder.clone();
+                let method = request.method;
+                let params = request.params.unwrap_or_else(|| serde_json::json!({}));
+                return Some(
+                    match tokio::task::spawn_blocking(move || recorder.call(&method, &params)).await
+                    {
+                        Ok(Ok(value)) => reply(id, &value),
+                        Ok(Err(error)) => {
+                            tracing::debug!(%error, "recording request rejected");
+                            error_line(
+                                id,
+                                proto::Error::new(
+                                    proto::code::INVALID_PARAMS,
+                                    "Recording request rejected; check recording state or clip ID",
+                                ),
+                            )
+                        }
+                        Err(_) => error_line(
+                            id,
+                            proto::Error::new(
+                                proto::code::INTERNAL_ERROR,
+                                "Recording worker failed",
+                            ),
+                        ),
+                    },
+                );
+            }
+            return Some(error_line(
+                id,
+                proto::Error::new(
+                    proto::code::METHOD_NOT_FOUND,
+                    "On-board recording is not configured on R16",
+                ),
+            ));
+        }
+    }
+
     let call = match request.as_call() {
         Ok(call) => call,
         Err(e) => {
@@ -139,6 +393,26 @@ async fn handle(line: &str, pool: &mut Pool, video: Video) -> Option<String> {
             return Some(error_line(id, e));
         }
     };
+
+    if pool.read_only {
+        if matches!(&call, proto::Call::Hello(_)) {
+            return serde_json::to_string(&proto::Response::ok(
+                id,
+                &serde_json::json!({
+                    "api_version": proto::API_VERSION,
+                    "daemon_version": null,
+                    "revision": null,
+                }),
+            ))
+            .ok();
+        }
+        if !matches!(
+            &call,
+            proto::Call::RobotHealth | proto::Call::RobotMode | proto::Call::RobotSubscribe(_)
+        ) {
+            return Some(error_line(id, route::refusal(&call)));
+        }
+    }
 
     match route::route_for(&call) {
         Route::Refused => {
@@ -154,6 +428,9 @@ async fn handle(line: &str, pool: &mut Pool, video: Video) -> Option<String> {
                     // will ever come back", and `robotd` is the service most likely to be missing
                     // because it is the one an update restarts.
                     tracing::debug!(method = call.method(), error = %e, "upstream unreachable");
+                    if pool.read_only && matches!(call, proto::Call::RobotHealth) {
+                        return Some(host_health_line(id));
+                    }
                     Some(error_line(
                         id,
                         proto::Error::new(
@@ -165,6 +442,28 @@ async fn handle(line: &str, pool: &mut Pool, video: Video) -> Option<String> {
             }
         }
     }
+}
+
+/// R16's motor-bus guard may intentionally prevent robotd from starting.
+fn host_health_line(id: Option<proto::Id>) -> String {
+    use crate::host_health;
+    let usage = host_health::usage();
+    let mut fields = serde_json::json!({
+        "healthy": false,
+        "degraded": true,
+        "reason": "robotd unavailable; board telemetry only",
+        "board_model": host_health::board_model(),
+        "cpu_percent": usage.cpu_percent,
+        "cpu_temp_c": usage.cpu_temp_c.or(usage.soc_temp_c),
+        "soc_temp_c": usage.soc_temp_c,
+        "gpu_temp_c": usage.gpu_temp_c,
+        "memory_total": usage.memory_total,
+        "memory_available": usage.memory_available,
+        "memory_used": usage.memory_total.zip(usage.memory_available)
+            .map(|(total, available)| total - available),
+    });
+    fields.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+    serde_json::to_string(&proto::Response::ok(id, &fields)).expect("Response serialises")
 }
 
 /// One refusal, as a line. Built through [`proto::Response`] rather than by hand so the envelope
@@ -180,6 +479,133 @@ mod tests {
     use crate::upstream::Sockets;
     use std::path::Path;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn duckbuddy_v48_rpc_reports_only_real_features() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, mut forwarded) = mpsc::channel(8);
+        let mut pool = Pool::new(sockets_in(dir.path()), tx);
+        pool.read_only = true;
+        let video = Video {
+            width: 640,
+            height: 360,
+            rotate: 0,
+        };
+        let call = |method| serde_json::json!({"jsonrpc":"2.0","id":9,"method":method}).to_string();
+        for (method, code) in [
+            ("robot.featureSet", proto::code::METHOD_NOT_FOUND),
+            ("robot.modeStop", proto::code::METHOD_NOT_FOUND),
+            ("media.recording.status", proto::code::METHOD_NOT_FOUND),
+            ("media.recording.list", proto::code::METHOD_NOT_FOUND),
+            ("media.recording.chunk", proto::code::METHOD_NOT_FOUND),
+            ("media.recording.start", proto::code::METHOD_NOT_FOUND),
+            ("media.recording.stop", proto::code::METHOD_NOT_FOUND),
+        ] {
+            let response = handle(
+                &call(method),
+                &mut pool,
+                video,
+                #[cfg(target_os = "linux")]
+                None,
+                #[cfg(target_os = "linux")]
+                None,
+                #[cfg(target_os = "linux")]
+                None,
+            )
+            .await
+            .unwrap();
+            let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(response["id"], 9);
+            assert_eq!(response["error"]["code"], code, "{method}");
+        }
+        let raw = handle(
+            &call("robot.features"),
+            &mut pool,
+            video,
+            #[cfg(target_os = "linux")]
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+        .await
+        .unwrap();
+        let response: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let features = response["result"]["features"].as_array().unwrap();
+        assert_eq!(response["result"]["schema_version"], 1);
+        assert_eq!(features.len(), 6);
+        assert!(features.iter().all(|f| f["available"] == false
+            && f["enabled"] == false
+            && f["reason_code"] == "unsupported"));
+        assert!(forwarded.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn duckbuddy_read_only_cannot_relax_or_initialize_servos() {
+        let (out, _rx) = mpsc::channel(1);
+        let mut pool = Pool::new(Sockets::default(), out);
+        pool.read_only = true;
+        let video = Video {
+            width: 640,
+            height: 360,
+            rotate: 0,
+        };
+        for method in ["robot.init", "robot.relax", "robot.stop", "robot.shutdown"] {
+            let line = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}"}}"#);
+            let result = handle(
+                &line,
+                &mut pool,
+                video,
+                #[cfg(target_os = "linux")]
+                None,
+                #[cfg(target_os = "linux")]
+                None,
+                #[cfg(target_os = "linux")]
+                None,
+            )
+            .await
+            .expect("explicit refusal");
+            assert!(result.contains("not available over WebRTC"), "{result}");
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn duckbuddy_returns_host_readings_without_robotd() {
+        let dir = tempfile::tempdir().unwrap();
+        let (out, _rx) = mpsc::channel(1);
+        let mut pool = Pool::new(sockets_in(dir.path()), out);
+        pool.read_only = true;
+        let video = Video {
+            width: 640,
+            height: 360,
+            rotate: 0,
+        };
+        let line = r#"{"jsonrpc":"2.0","id":42,"method":"robot.health"}"#;
+        let reply = handle(
+            line,
+            &mut pool,
+            video,
+            #[cfg(target_os = "linux")]
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+        .await
+        .unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["id"], 42);
+        let result = reply["result"].as_object().unwrap();
+        assert_eq!(result["healthy"], false);
+        assert_eq!(result["degraded"], true);
+        assert!(result["memory_total"].as_u64().unwrap() > 0);
+        for key in ["imu", "motors", "battery", "control_loop"] {
+            assert!(!result.contains_key(key), "{key} must not be fabricated");
+        }
+    }
 
     /// A daemon that reads one line, replies with the next canned line, and remembers what it saw.
     fn fake_daemon(

@@ -18,6 +18,7 @@
 //! peer wired to [`session::run`].
 
 pub mod config;
+mod host_health;
 pub mod producer;
 pub mod route;
 pub mod session;
@@ -38,3 +39,12 @@ pub mod exposure;
 /// reads the same raw branch, in the same pixel format the pipeline names.
 #[cfg(target_os = "linux")]
 pub mod detect;
+
+#[cfg(target_os = "linux")]
+mod duckbuddy_camera;
+
+#[cfg(target_os = "linux")]
+pub mod recordings;
+
+#[cfg(target_os = "linux")]
+pub mod duckbuddy_roam;
