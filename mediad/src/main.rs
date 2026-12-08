@@ -369,6 +369,7 @@ fn main() -> ExitCode {
             let mut sockets = mediad::upstream::Sockets::default();
             if args.duckbuddy {
                 sockets.robot = "/tmp/robotd.sock".into();
+                sockets.tof = "/tmp/tofd.sock".into();
             }
             let mut pool = mediad::upstream::Pool::new(sockets, replies_tx);
             pool.read_only = args.duckbuddy;

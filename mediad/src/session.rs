@@ -406,9 +406,25 @@ async fn handle(
             ))
             .ok();
         }
+        if matches!(&call, proto::Call::RobotHealth) {
+            // Do not put host counters behind a socket that connected but
+            // never replies because the motor bus is still starting.
+            #[cfg(target_os = "linux")]
+            let native = crate::duckbuddy_roam::local_rpc(
+                pool.robot_path(),
+                "robot.health",
+                serde_json::json!({}),
+                std::time::Duration::from_millis(350),
+            )
+            .await
+            .ok();
+            #[cfg(not(target_os = "linux"))]
+            let native = None;
+            return Some(reply(id, &duckbuddy_health(native)));
+        }
         if !matches!(
             &call,
-            proto::Call::RobotHealth | proto::Call::RobotMode | proto::Call::RobotSubscribe(_)
+            proto::Call::RobotMode | proto::Call::RobotSubscribe(_) | proto::Call::TofStream
         ) {
             return Some(error_line(id, route::refusal(&call)));
         }
@@ -428,8 +444,14 @@ async fn handle(
                     // will ever come back", and `robotd` is the service most likely to be missing
                     // because it is the one an update restarts.
                     tracing::debug!(method = call.method(), error = %e, "upstream unreachable");
-                    if pool.read_only && matches!(call, proto::Call::RobotHealth) {
-                        return Some(host_health_line(id));
+                    if pool.read_only && matches!(call, proto::Call::TofStream) {
+                        return Some(reply(
+                            id,
+                            &serde_json::json!({
+                                "accepted": false, "unavailable": "R16 ToF 服务未就绪",
+                                "rows":0, "cols":0, "hz":0,
+                            }),
+                        ));
                     }
                     Some(error_line(
                         id,
@@ -445,13 +467,18 @@ async fn handle(
 }
 
 /// R16's motor-bus guard may intentionally prevent robotd from starting.
-fn host_health_line(id: Option<proto::Id>) -> String {
+fn duckbuddy_health(native: Option<serde_json::Value>) -> serde_json::Value {
     use crate::host_health;
     let usage = host_health::usage();
-    let mut fields = serde_json::json!({
-        "healthy": false,
-        "degraded": true,
-        "reason": "robotd unavailable; board telemetry only",
+    let mut result = native
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| {
+            serde_json::json!({
+                "healthy": false, "degraded": true,
+                "reason": "robotd unavailable; board telemetry only",
+            })
+        });
+    let fields = serde_json::json!({
         "board_model": host_health::board_model(),
         "cpu_percent": usage.cpu_percent,
         "cpu_temp_c": usage.cpu_temp_c.or(usage.soc_temp_c),
@@ -462,8 +489,13 @@ fn host_health_line(id: Option<proto::Id>) -> String {
         "memory_used": usage.memory_total.zip(usage.memory_available)
             .map(|(total, available)| total - available),
     });
-    fields.as_object_mut().unwrap().retain(|_, v| !v.is_null());
-    serde_json::to_string(&proto::Response::ok(id, &fields)).expect("Response serialises")
+    let result_fields = result.as_object_mut().expect("filtered object");
+    for (name, value) in fields.as_object().expect("host readings object") {
+        if !value.is_null() {
+            result_fields.insert(name.clone(), value.clone());
+        }
+    }
+    result
 }
 
 /// One refusal, as a line. Built through [`proto::Response`] rather than by hand so the envelope
@@ -605,6 +637,106 @@ mod tests {
         for key in ["imu", "motors", "battery", "control_loop"] {
             assert!(!result.contains_key(key), "{key} must not be fabricated");
         }
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn duckbuddy_health_timeout_keeps_host_metrics() {
+        let dir = tempfile::tempdir().unwrap();
+        let sockets = sockets_in(dir.path());
+        let listener = tokio::net::UnixListener::bind(&sockets.robot).unwrap();
+        let hung = tokio::spawn(async move {
+            let (_s, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let (out, mut forwarded) = mpsc::channel(1);
+        let mut pool = Pool::new(sockets, out);
+        pool.read_only = true;
+        let video = Video {
+            width: 640,
+            height: 360,
+            rotate: 0,
+        };
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            handle(
+                r#"{"jsonrpc":"2.0","id":42,"method":"robot.health"}"#,
+                &mut pool,
+                video,
+                None,
+                None,
+                None,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let res: serde_json::Value = serde_json::from_str(&res).unwrap();
+        assert_eq!(res["result"]["degraded"], true);
+        assert!(res["result"]["memory_total"].as_u64().unwrap() > 0);
+        assert!(forwarded.try_recv().is_err());
+        hung.abort();
+    }
+
+    #[test]
+    fn duckbuddy_health_preserves_real_robot_fields() {
+        let combined = duckbuddy_health(Some(
+            serde_json::json!({"battery_mv":7400,"degraded":false}),
+        ));
+        assert_eq!(combined["battery_mv"], 7400);
+        assert_eq!(combined["degraded"], false);
+    }
+
+    #[tokio::test]
+    async fn duckbuddy_tof_uses_independent_socket_without_robotd() {
+        let d = tempfile::tempdir().unwrap();
+        let listener = tokio::net::UnixListener::bind(d.path().join("tof.sock")).unwrap();
+        let mock = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut request = String::new();
+            stream.read_line(&mut request).await.unwrap();
+            assert!(request.contains("tof.stream"));
+            let ack = serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"accepted":true,"rows":8,"cols":8,"hz":15}});
+            let frame = serde_json::json!({"jsonrpc":"2.0","method":"tof.frame","params":{
+                "seq":1,"rows":8,"cols":8,"distance_mm":vec![350;64],"status":vec![5;64]
+            }});
+            stream
+                .get_mut()
+                .write_all(format!("{ack}\n{frame}\n").as_bytes())
+                .await
+                .unwrap();
+        });
+        let (out, mut rx) = mpsc::channel(8);
+        let mut pool = Pool::new(sockets_in(d.path()), out);
+        pool.read_only = true;
+        let video = Video {
+            width: 640,
+            height: 360,
+            rotate: 0,
+        };
+        let own = handle(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tof.stream","params":{}}"#,
+            &mut pool,
+            video,
+            #[cfg(target_os = "linux")]
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+        .await;
+        assert!(own.is_none(), "{own:?}");
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            assert!(rx.recv().await.unwrap().contains("accepted"));
+            let frame: serde_json::Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+            assert_eq!(frame["method"], "tof.frame");
+            assert_eq!(frame["params"]["distance_mm"].as_array().unwrap().len(), 64);
+            mock.await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     /// A daemon that reads one line, replies with the next canned line, and remembers what it saw.

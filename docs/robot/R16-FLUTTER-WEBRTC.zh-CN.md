@@ -5,7 +5,8 @@
 | Flutter / V48 功能 | R16 实现与限制 |
 | --- | --- |
 | 画面、方向、WebRTC 延迟 | 使用 R16 共享预览和 `media.video` 方向元数据；延迟仍由 Flutter 从 WebRTC 连接统计。 |
-| `robot.health`、主板/CPU/内存/温度 | 保留现有 R16 健康上报；robotd 不在时允许 mediad 单独读主机数据，缺失不造值。 |
+| `robot.health`、主板/CPU/内存/温度 | mediad 独立采集主机数据；robotd 有回应就合并真实机器人状态，没有回应或超时就降级为仅主机信息。缺失不造值。 |
+| ToF 测距 | 直接订阅 R16 `/tmp/tofd.sock`，沿用 Flutter 的 `tof.stream` / `tof.frame`。不依赖 robotd 或舵机，也不为缺失的传感器生成测距。 |
 | `robot.features` | 返回 V48 schema 1；缺少实现的条目明确标注 `available:false` 和 `reason_code:"unsupported"`。 |
 | 自主探索 | 客户端的 `robot.featureSet(autonomous)` 和旧 `robot.autonomous` 开关映射到原生 ducklife `life.event(roam)`。显示状态从 `life.state` 读回，不按请求推断。不直接写 robotd、不回退到 lifed。 |
 | 追激光、追人、追鸭、抱起停步、M4 头部 IMU | 尚未接 R16 对应后端。不得显示已启用；直接请求返回“不支持”。未来接入时要验证模式互斥和退出行为。 |
